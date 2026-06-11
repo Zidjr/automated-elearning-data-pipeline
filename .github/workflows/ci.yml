@@ -1,0 +1,65 @@
+name: CI
+
+on:
+  push:
+    branches: [main, "feat/**"]
+  pull_request:
+    branches: [main]
+
+jobs:
+  warehouse-and-api:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.11"
+
+      - name: Sync Python dependencies
+        run: uv sync --python 3.11 --frozen
+
+      - name: Lint Python & SQL
+        run: |
+          uv run ruff check src dashboard tests local_solution/airflow_home/dags
+          uv run sqlfluff lint local_solution/airflow_home/course-data-pipeline/dbt_project/models --config .sqlfluff
+
+      - name: Load stratified sample & verify double dbt build idempotency
+        env:
+          ELEARNING_DUCKDB_PATH: ${{ github.workspace }}/data/warehouse/ci_elearning.duckdb
+          DBT_DIR: ${{ github.workspace }}/local_solution/airflow_home/course-data-pipeline/dbt_project
+        run: |
+          uv run python -m src.warehouse.load_raw --source sample --db-path "$ELEARNING_DUCKDB_PATH"
+          uv run dbt deps --project-dir "$DBT_DIR" --profiles-dir "$DBT_DIR"
+          uv run dbt build --project-dir "$DBT_DIR" --profiles-dir "$DBT_DIR"
+          uv run dbt build --project-dir "$DBT_DIR" --profiles-dir "$DBT_DIR"
+
+      - name: Run pytest suite
+        run: uv run pytest -v
+
+  dashboard-web:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: dashboard/web
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 11
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "pnpm"
+          cache-dependency-path: dashboard/web/pnpm-lock.yaml
+
+      - name: Install frontend dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Typecheck and build UI
+        run: |
+          pnpm run typecheck
+          pnpm run build

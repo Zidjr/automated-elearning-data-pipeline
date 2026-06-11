@@ -1,0 +1,12 @@
+[sqlfluff]
+dialect = duckdb
+templater = jinja
+max_line_length = 120
+exclude_rules = AL01,AL02,AM04,CP01,CP02,CP03,CV06,LT01,LT02,LT05,LT12,RF02,RF04,RF06,ST06,ST07
+
+[sqlfluff:templater:jinja:macros]
+standardize_language = {% macro standardize_language(col) %}coalesce(cast({{ col }} as varchar), 'Other / Unknown'){% endmacro %}
+parse_duration = {% macro parse_duration(col) %}try_cast({{ col }} as float){% endmacro %}
+ref = {% macro ref(model_name) %}main.{{ model_name }}{% endmacro %}
+source = {% macro source(src, tbl) %}main.{{ tbl }}{% endmacro %}
+config = {% macro config(materialized=None, schema=None) %}{% endmacro %}

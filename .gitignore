@@ -1,0 +1,47 @@
+# Python & virtual environments
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+
+# Secrets & local runtime credentials
+.env
+*.env
+!.env.example
+cookie.txt
+*cookies*.txt
+
+# DuckDB & large raw datasets (commit only data/sample/*.parquet)
+*.duckdb
+*.duckdb.wal
+data/warehouse/
+data/raw/
+local_solution/airflow_home/course-data-pipeline/dbt_project/seeds/*.csv
+local_solution/airflow_home/course-data-pipeline/dbt_project/target/
+local_solution/airflow_home/course-data-pipeline/dbt_project/dbt_packages/
+local_solution/airflow_home/course-data-pipeline/dbt_project/logs/
+local_solution/airflow_home/logs/
+local_solution/airflow_home/airflow.db
+local_solution/airflow_home/airflow.cfg
+local_solution/airflow_home/data/
+local_solution/airflow_home/output/
+
+# Scrapers runtime caches & outputs
+scrapers/*/cache/
+scrapers/*/data/
+scrapers/*/output/
+scrapers/*/logs/
+scrapers/*/state.json
+
+# Frontend
+dashboard/web/node_modules/
+dashboard/web/dist/
+
+# OS & tool scratch
+.DS_Store
+.user.yml
+*.log

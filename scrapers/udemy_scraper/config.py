@@ -1,6 +1,7 @@
 """
 Udemy Scraper Configuration
 """
+import os
 from pathlib import Path
 
 # ========== ENDPOINTS ==========
@@ -10,9 +11,14 @@ COURSE_DETAILS_URL = "https://www.udemy.com/api-2.0/courses/{course_id}/"
 
 # ========== COOKIE ==========
 def load_cookie() -> str:
+    env_cookie = os.environ.get("UDEMY_COOKIE", "").strip()
+    if env_cookie:
+        return env_cookie
     cookie_file = Path(__file__).parent / "cookie.txt"
     if not cookie_file.exists():
-        raise FileNotFoundError("❌ cookie.txt not found!")
+        raise FileNotFoundError(
+            "UDEMY_COOKIE env var is unset and cookie.txt was not found."
+        )
     return cookie_file.read_text(encoding="utf-8").strip()
 
 UDEMY_COOKIE = load_cookie()
