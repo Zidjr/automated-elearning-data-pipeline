@@ -20,7 +20,7 @@ platform_stats AS (
         ROUND(AVG(value_score), 2) AS avg_value_score,
         ROUND(AVG(weighted_rating), 2) AS avg_weighted_rating,
         ROUND(AVG(cost_per_hour), 2) AS avg_cost_per_hour,
-        COUNT(CASE WHEN price = 0 OR price IS NULL THEN 1 END) AS free_courses,
+        COUNT(CASE WHEN price = 0 THEN 1 END) AS free_courses,
         COUNT(CASE WHEN rating >= 4.5 THEN 1 END) AS high_rated_courses,
         ROUND(
             COUNT(CASE WHEN rating >= 4.5 THEN 1 END) * 100.0 / NULLIF(COUNT(*), 0),

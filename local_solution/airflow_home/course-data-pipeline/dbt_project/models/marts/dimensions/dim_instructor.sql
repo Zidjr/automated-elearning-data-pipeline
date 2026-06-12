@@ -1,15 +1,31 @@
 {{ config(materialized='table') }}
 
-with instructors as (
-    select distinct
-        coalesce(instructor,'Unknown Instructor') as instructor_name
-    from {{ ref('int_courses_standardized') }})
+with known_instructors as (
+    select distinct instructor as instructor_name
+    from {{ ref('int_courses_standardized') }}
+    where instructor is not null
+        and instructor != 'Unknown Instructor'
+),
+
+numbered as (
+    select
+        row_number() over (order by instructor_name) as instructor_id,
+        instructor_name
+    from known_instructors
+),
+
+unknown_instructor as (
+    select
+        -1 as instructor_id,
+        'Unknown Instructor' as instructor_name
+)
 
 select
-    case
-        when instructor_name = 'Unknown Instructor' then -1
-        else row_number() over(order by instructor_name)
-    end as instructor_id,
+    instructor_id,
     instructor_name
-
-from instructors
+from numbered
+union all
+select
+    instructor_id,
+    instructor_name
+from unknown_instructor

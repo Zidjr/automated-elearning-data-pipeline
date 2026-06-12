@@ -45,12 +45,12 @@ SELECT
     ) AS pct_of_platform
 FROM tier_summary
 ORDER BY
-    platform,
+    platform ASC,
     CASE quality_tier
         WHEN 'Premium' THEN 1
         WHEN 'High' THEN 2
         WHEN 'Medium' THEN 3
         WHEN 'Low' THEN 4
         ELSE 5
-    END,
+    END ASC,
     total_enrolled DESC

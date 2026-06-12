@@ -76,6 +76,7 @@ models:
 
       - name: offering_sk
         tests:
+          - unique
           - not_null
           - relationships:
               to: ref('dim_offering')

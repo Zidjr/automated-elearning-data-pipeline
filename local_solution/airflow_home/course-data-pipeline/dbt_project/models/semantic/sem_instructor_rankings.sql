@@ -1,41 +1,46 @@
 {{ config(materialized='table') }}
 
-WITH source AS (
-    SELECT * FROM {{ ref('int_courses_standardized') }}
-    WHERE instructor IS NOT NULL AND TRIM(instructor) != ''
+with source as (
+    select *
+    from {{ ref('int_courses_standardized') }}
+    where instructor is not null and trim(instructor) != ''
 ),
 
-instructor_stats AS (
-    SELECT
+instructor_stats as (
+    select
         instructor,
-        COUNT(*) AS course_count,
-        COUNT(DISTINCT platform) AS platforms_count,
-        STRING_AGG(DISTINCT platform, ', ') AS platforms,
-        STRING_AGG(DISTINCT domain_name, ', ') AS domains,
-        ROUND(AVG(rating), 2) AS avg_rating,
-        SUM(enrolled_students) AS total_students,
-        ROUND(AVG(enrolled_students), 0) AS avg_students_per_course,
-        SUM(review_count) AS total_reviews,
-        ROUND(AVG(engagement_rate_pct), 2) AS avg_engagement_pct,
-        ROUND(AVG(value_score), 2) AS avg_value_score,
-        ROUND(AVG(weighted_rating), 2) AS avg_weighted_rating,
-        ROUND(
-            (COALESCE(AVG(rating), 0) * 0.4)
-            + (LN(COALESCE(SUM(enrolled_students), 0) + 1) * 0.3)
-            + (COALESCE(AVG(engagement_rate_pct), 0) * 0.3),
+        count(*) as course_count,
+        count(distinct platform) as platforms_count,
+        string_agg(distinct platform, ', ' order by platform) as platforms,
+        string_agg(distinct domain_name, ', ' order by domain_name) as domains,
+        round(avg(rating), 2) as avg_rating,
+        sum(enrolled_students) as total_students,
+        round(avg(enrolled_students), 0) as avg_students_per_course,
+        sum(review_count) as total_reviews,
+        round(avg(engagement_rate_pct), 2) as avg_engagement_pct,
+        round(avg(value_score), 2) as avg_value_score,
+        round(avg(weighted_rating), 2) as avg_weighted_rating,
+        round(
+            (coalesce(avg(rating), 0) * 0.4)
+            + (ln(coalesce(sum(enrolled_students), 0) + 1) * 0.3)
+            + (coalesce(avg(engagement_rate_pct), 0) * 0.3),
             2
-        ) AS composite_score
-    FROM source
-    GROUP BY instructor
-    HAVING COUNT(*) >= 2
+        ) as composite_score
+    from source
+    group by instructor
+    having count(*) >= 2
 ),
 
-ranked AS (
-    SELECT
+ranked as (
+    select
         *,
-        ROW_NUMBER() OVER (ORDER BY composite_score DESC) AS overall_rank,
-        NTILE(10) OVER (ORDER BY composite_score DESC) AS decile
-    FROM instructor_stats
+        row_number() over (
+            order by composite_score desc, total_students desc nulls last, instructor asc
+        ) as overall_rank,
+        ntile(10) over (
+            order by composite_score desc, total_students desc nulls last, instructor asc
+        ) as decile
+    from instructor_stats
 )
 
-SELECT * FROM ranked
+select * from ranked
