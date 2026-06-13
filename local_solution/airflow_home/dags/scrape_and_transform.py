@@ -1,332 +1,204 @@
-"""
-Scrape & Transform Pipeline DAG
-================================
-End-to-end pipeline that scrapes Udemy course data, aligns the CSV output
-to the dbt seed schema, and runs the full dbt pipeline.
+"""Scrape & Transform Pipeline DAG (Experimental / Opt-In).
 
-Pipeline steps:
-    1. validate_cookie   – Check if the Udemy cookie is still valid
-    2. scrape_udemy      – Run the Udemy scraper (main.py)
-    3. align_and_copy    – Rename/reorder columns, copy CSV to dbt seeds/
-    4. dbt_deps          – Install dbt packages
-    5. dbt_seed          – Load CSV seed data into DuckDB
-    6. dbt_snapshot      – Capture SCD Type 2 snapshots
-    7. dbt_run           – Build all models (staging → intermediate → marts → semantic)
-    8. dbt_test          – Run all data quality tests
+Optional full-refresh DAG that runs the Coursera, Udacity, and Udemy scrapers,
+aligns the scraped CSV outputs to the dbt staging schemas via
+``src.warehouse.align_scrapers``, loads them into DuckDB, and runs the
+dbt warehouse build.
 
-Trigger: Manual only (schedule_interval=None)
+Prerequisites for live scraping (not baked into the default warehouse image):
+- Set ``UDEMY_COOKIE`` via environment variable (never commit cookies).
+- Install scraper extras (``curl_cffi``, ``cloudscraper``, ``beautifulsoup4``)
+  and mount writable scraper output directories.
 """
 
-import os
+from __future__ import annotations
+
 import logging
-import shutil
+import os
+import shlex
 from datetime import datetime, timedelta
 from pathlib import Path
 
 import pandas as pd
-
 from airflow import DAG
 from airflow.operators.bash import BashOperator
 from airflow.operators.python import PythonOperator
 
+from src.warehouse.align_scrapers import (
+    align_coursera_df,
+    align_udacity_df,
+    align_udemy_df,
+)
+
 logger = logging.getLogger(__name__)
 
-# ──────────────────────────────────────────────────────────────────────────────
-# Path Configuration
-# ──────────────────────────────────────────────────────────────────────────────
-
 AIRFLOW_HOME = os.environ.get("AIRFLOW_HOME", "/opt/airflow")
+SCRAPERS_ROOT = os.environ.get("SCRAPERS_ROOT", os.path.join(AIRFLOW_HOME, "scrapers"))
+UDEMY_SCRAPER_DIR = os.path.join(SCRAPERS_ROOT, "udemy_scraper")
+UDACITY_SCRAPER_DIR = os.path.join(SCRAPERS_ROOT, "udacity_scraper")
+COURSERA_SCRAPER_DIR = os.path.join(SCRAPERS_ROOT, "coursera_scraper")
 
-# Udemy Scraper paths
-UDEMY_SCRAPER_DIR = os.path.join(AIRFLOW_HOME, "udemy_scraper", "udemy_scraper")
 UDEMY_OUTPUT_CSV = os.path.join(UDEMY_SCRAPER_DIR, "data", "udemy_courses.csv")
-
-# Udacity Scraper paths
-UDACITY_SCRAPER_DIR = os.path.join(AIRFLOW_HOME, "udacity_scraper")
 UDACITY_OUTPUT_CSV = os.path.join(UDACITY_SCRAPER_DIR, "udacity_courses_complete.csv")
-
-# Coursera Scraper paths
-COURSERA_SCRAPER_DIR = os.path.join(AIRFLOW_HOME, "coursera_scraper")
 COURSERA_OUTPUT_CSV = os.path.join(COURSERA_SCRAPER_DIR, "output", "coursera_courses.csv")
 
-# dbt paths
 DBT_PROJECT_DIR = os.environ.get(
     "DBT_PROJECT_DIR",
     os.path.join(AIRFLOW_HOME, "course-data-pipeline", "dbt_project"),
 )
-DBT_PROFILES_DIR = os.environ.get(
-    "DBT_PROFILES_DIR",
-    os.path.join(AIRFLOW_HOME, "course-data-pipeline", "dbt_project"),
-)
-DBT_SEED_DIR = os.path.join(DBT_PROJECT_DIR, "seeds")
+DBT_PROFILES_DIR = os.environ.get("DBT_PROFILES_DIR", DBT_PROJECT_DIR)
 DBT_EXECUTABLE = os.environ.get("DBT_EXECUTABLE", "dbt")
+RAW_EXPORT_DIR = os.environ.get(
+    "ELEARNING_RAW_CSV_DIR",
+    os.path.join(AIRFLOW_HOME, "data", "raw"),
+)
+DUCKDB_PATH = os.environ.get(
+    "ELEARNING_DUCKDB_PATH",
+    os.path.join(AIRFLOW_HOME, "data", "warehouse", "airflow_elearning.duckdb"),
+)
 
-UDEMY_SEED_CSV = os.path.join(DBT_SEED_DIR, "udemy_final_data.csv")
-UDACITY_SEED_CSV = os.path.join(DBT_SEED_DIR, "udacity_final_data.csv")
-COURSERA_SEED_CSV = os.path.join(DBT_SEED_DIR, "coursera_final_data.csv")
-
-
-# ──────────────────────────────────────────────────────────────────────────────
-# Helper Functions
-# ──────────────────────────────────────────────────────────────────────────────
 
 def dbt_command(subcommand: str) -> str:
-    """Build a dbt CLI command string."""
+    """Build a safe dbt CLI command string."""
     return (
-        f"cd {DBT_PROJECT_DIR} && "
-        f"{DBT_EXECUTABLE} {subcommand} "
-        f"--project-dir {DBT_PROJECT_DIR} "
-        f"--profiles-dir {DBT_PROFILES_DIR} "
+        f"cd {shlex.quote(DBT_PROJECT_DIR)} && "
+        f"ELEARNING_DUCKDB_PATH={shlex.quote(DUCKDB_PATH)} "
+        f"{shlex.quote(DBT_EXECUTABLE)} {subcommand} "
+        f"--project-dir {shlex.quote(DBT_PROJECT_DIR)} "
+        f"--profiles-dir {shlex.quote(DBT_PROFILES_DIR)} "
     )
 
 
-def align_and_copy_csv(**context):
-    """
-    Read the scraper output CSV, align columns to match the dbt seed schema,
-    and copy it to the dbt seeds directory.
-
-    Scraper outputs:
-        course_id, Course_Title, Course_URL, Platform, Language, Description,
-        Skills, Level, Price, No_of_Reviews, No_of_Students_enrolled,
-        Programming_Instructor, Last_Update, Type_of_Course, Duration
-
-    dbt seed expects:
-        course_id, Course_Title, Course_URL, Platform, Language, Description,
-        Skills, Level, Price, No_of_Reviews, No_of_Students,
-        Programming_Instructor, Last_Update, Type_of_Course, Duration,
-        offering_Type, rate, price model
-    """
-    # --- Process Udemy ---
-    if os.path.exists(UDEMY_OUTPUT_CSV):
-        logger.info(f"Reading Udemy output: {UDEMY_OUTPUT_CSV}")
-        df_udemy = pd.read_csv(UDEMY_OUTPUT_CSV, encoding="utf-8-sig")
-        unnamed = [c for c in df_udemy.columns if c.startswith("Unnamed")]
-        if unnamed: df_udemy = df_udemy.drop(columns=unnamed)
-        df_udemy = df_udemy.rename(columns={"No_of_Students_enrolled": "No_of_Students"})
-        if "offering_Type" not in df_udemy.columns: df_udemy["offering_Type"] = "Course"
-        if "rate" not in df_udemy.columns: df_udemy["rate"] = ""
-        if "price model" not in df_udemy.columns:
-            df_udemy["price model"] = df_udemy["Price"].apply(
-                lambda p: "Free" if str(p).strip().lower() in ("free", "0", "") else "One Time"
-            )
-        if "course_id" in df_udemy.columns:
-            df_udemy = df_udemy.drop_duplicates(subset=["course_id"], keep="last")
-        os.makedirs(DBT_SEED_DIR, exist_ok=True)
-        df_udemy.to_csv(UDEMY_SEED_CSV, index=False, encoding="utf-8-sig")
-        logger.info(f"Saved {len(df_udemy)} Udemy rows to {UDEMY_SEED_CSV}")
-    else:
-        logger.warning("Udemy output CSV not found. Skipping Udemy alignment.")
-
-    # --- Process Udacity ---
-    if os.path.exists(UDACITY_OUTPUT_CSV):
-        logger.info(f"Reading Udacity output: {UDACITY_OUTPUT_CSV}")
-        df_udacity = pd.read_csv(UDACITY_OUTPUT_CSV, encoding="utf-8-sig")
-        unnamed = [c for c in df_udacity.columns if c.startswith("Unnamed")]
-        if unnamed: df_udacity = df_udacity.drop(columns=unnamed)
-        
-        # Add required dbt seed columns for Udacity if missing
-        if "monthly_price" not in df_udacity.columns: df_udacity["monthly_price"] = ""
-        if "offering_type" not in df_udacity.columns: df_udacity["offering_type"] = "Course"
-        if "Avg_Rating" not in df_udacity.columns: df_udacity["Avg_Rating"] = ""
-        if "Review_Count" not in df_udacity.columns: df_udacity["Review_Count"] = ""
-        if "Best_Category" not in df_udacity.columns: df_udacity["Best_Category"] = ""
-        
-        # Rename to match Udacity seed schema
-        rename_map = {
-            "No. of Reviews / Ratings": "Review_Count",
-            "No. of Students enrolled": "enrolled_students",
-            "Type of Course": "offering_type",
-            "Duration": "Duration_Hours",
-            "Price": "Price_Model"
-        }
-        df_udacity = df_udacity.rename(columns=rename_map)
-        
-        if "course_id" in df_udacity.columns:
-            df_udacity = df_udacity.drop_duplicates(subset=["course_id"], keep="last")
-        df_udacity.to_csv(UDACITY_SEED_CSV, index=False, encoding="utf-8-sig")
-        logger.info(f"Saved {len(df_udacity)} Udacity rows to {UDACITY_SEED_CSV}")
-    else:
-        logger.warning("Udacity output CSV not found. Skipping Udacity alignment.")
-
-    # --- Process Coursera ---
-    if os.path.exists(COURSERA_OUTPUT_CSV):
-        logger.info(f"Reading Coursera output: {COURSERA_OUTPUT_CSV}")
-        df_coursera = pd.read_csv(COURSERA_OUTPUT_CSV, encoding="utf-8-sig")
-        unnamed = [c for c in df_coursera.columns if c.startswith("Unnamed")]
-        if unnamed: df_coursera = df_coursera.drop(columns=unnamed)
-        
-        # Add required dbt seed columns for Coursera if missing
-        if "monthly_price" not in df_coursera.columns: df_coursera["monthly_price"] = ""
-        if "offering_type" not in df_coursera.columns: df_coursera["offering_type"] = "Course"
-        if "Best_Category" not in df_coursera.columns: df_coursera["Best_Category"] = ""
-        
-        # Rename to match Coursera seed schema
-        rename_map = {
-            "No. of Reviews / Ratings": "Review_Count",
-            "No. of Students enrolled": "enrolled_students",
-            "Type_of_Course": "offering_type",
-            "Duration": "Duration_Hours",
-            "Price": "Price_Model"
-        }
-        df_coursera = df_coursera.rename(columns=rename_map)
-        
-        if "course_id" in df_coursera.columns:
-            df_coursera = df_coursera.drop_duplicates(subset=["course_id"], keep="last")
-        df_coursera.to_csv(COURSERA_SEED_CSV, index=False, encoding="utf-8-sig")
-        logger.info(f"Saved {len(df_coursera)} Coursera rows to {COURSERA_SEED_CSV}")
-    else:
-        logger.warning("Coursera output CSV not found. Skipping Coursera alignment.")
-
-    # Push stats to XCom for downstream visibility
-    context["ti"].xcom_push(key="udemy_rows", value=len(df_udemy) if 'df_udemy' in locals() else 0)
-    context["ti"].xcom_push(key="udacity_rows", value=len(df_udacity) if 'df_udacity' in locals() else 0)
-    context["ti"].xcom_push(key="coursera_rows", value=len(df_coursera) if 'df_coursera' in locals() else 0)
+def validate_udemy_cookie() -> None:
+    """Verify UDEMY_COOKIE is set via environment variable before scraping Udemy."""
+    cookie = os.environ.get("UDEMY_COOKIE", "").strip()
+    if not cookie:
+        raise ValueError(
+            "UDEMY_COOKIE environment variable is empty. Set UDEMY_COOKIE in local .env "
+            "(never commit secrets) before triggering scrape_and_transform."
+        )
+    logger.info("UDEMY_COOKIE is configured (%d characters).", len(cookie))
 
 
-# ──────────────────────────────────────────────────────────────────────────────
-# Default Arguments
-# ──────────────────────────────────────────────────────────────────────────────
+def align_and_copy_csv(**context: dict) -> None:
+    """Align scraper CSV outputs to the exact dbt staging schemas and deduplicate."""
+    export_dir = Path(RAW_EXPORT_DIR)
+    export_dir.mkdir(parents=True, exist_ok=True)
+    counts = {"udemy_rows": 0, "udacity_rows": 0, "coursera_rows": 0}
+
+    jobs = [
+        (UDEMY_OUTPUT_CSV, align_udemy_df, "udemy_final_data.csv", "udemy_rows"),
+        (UDACITY_OUTPUT_CSV, align_udacity_df, "udacity_final_data.csv", "udacity_rows"),
+        (COURSERA_OUTPUT_CSV, align_coursera_df, "coursera_final_data.csv", "coursera_rows"),
+    ]
+    for src_csv, align_fn, dest_name, key in jobs:
+        if os.path.exists(src_csv):
+            df_aligned = align_fn(pd.read_csv(src_csv, encoding="utf-8-sig"))
+            df_aligned.to_csv(export_dir / dest_name, index=False, encoding="utf-8-sig")
+            counts[key] = len(df_aligned)
+        else:
+            logger.warning("Scraper output CSV missing (%s); skipping %s.", src_csv, dest_name)
+
+    ti = context.get("ti")
+    if ti is not None:
+        for key, value in counts.items():
+            ti.xcom_push(key=key, value=value)
+
 
 default_args = {
     "owner": "course_data_team",
     "depends_on_past": False,
-    "start_date": datetime(2024, 1, 1),
+    "start_date": datetime(2025, 1, 1),
     "email_on_failure": False,
     "email_on_retry": False,
-    "retries": 0,          # Scraping is long; don't auto-retry the whole thing
+    "retries": 0,
     "retry_delay": timedelta(minutes=5),
 }
-
-# ──────────────────────────────────────────────────────────────────────────────
-# DAG Definition
-# ──────────────────────────────────────────────────────────────────────────────
 
 with DAG(
     dag_id="scrape_and_transform",
     default_args=default_args,
     description=(
-        "End-to-end pipeline: scrape Udemy → align CSV → "
-        "dbt seed → snapshot → run → test."
+        "Full refresh pipeline: scrape Coursera/Udemy/Udacity -> align CSVs -> "
+        "DuckDB load -> staging/intermediate -> SCD2 snapshot -> marts/semantic -> tests."
     ),
-    schedule_interval=None,   # Manual trigger only
+    schedule=None,
     catchup=False,
-    tags=["scraper", "dbt", "duckdb", "udemy", "etl", "full-pipeline"],
+    is_paused_upon_creation=True,
+    tags=["scraper", "experimental", "dbt", "duckdb", "etl"],
     doc_md=__doc__,
 ) as dag:
-
-    # ── 1. Validate cookie ───────────────────────────────────────────────────
-    validate_cookie = BashOperator(
+    validate_cookie = PythonOperator(
         task_id="validate_cookie",
-        bash_command=(
-            f'cd {UDEMY_SCRAPER_DIR} && '
-            'python3 -c "'
-            'from config import HEADERS; '
-            'from curl_cffi import requests as r; '
-            'resp = r.get('
-            '    \\"https://www.udemy.com/api-2.0/courses/1565838/\\", '
-            '    headers=HEADERS, '
-            '    impersonate=\\"chrome120\\", '
-            '    timeout=15'
-            '); '
-            'print(f\\"Status: {resp.status_code}\\"); '
-            'assert resp.status_code == 200, '
-            'f\\"Cookie expired or invalid! Status: {resp.status_code}. '
-            'Please refresh cookie.txt\\"; '
-            'print(\\"✅ Cookie is valid\\")'
-            '" '
-        ),
-        doc_md=(
-            "Quick HTTP request to Udemy API to verify the cookie.txt is still "
-            "valid. Fails immediately with a clear message if the cookie has "
-            "expired, saving you from a long scrape that would fail mid-way."
-        ),
+        python_callable=validate_udemy_cookie,
+        doc_md="Ensure UDEMY_COOKIE environment variable is present before scraping.",
     )
 
-    # ── 2. Scrape Udemy ──────────────────────────────────────────────────────
     scrape_udemy = BashOperator(
         task_id="scrape_udemy",
-        bash_command=(
-            f"cd {UDEMY_SCRAPER_DIR} && "
-            "python3 main.py "
-        ),
-        execution_timeout=timedelta(hours=8),  # Scraping can take hours
-        doc_md=(
-            "Runs the Udemy scraper (main.py). Iterates over all 13 Udemy "
-            "categories, fetching course data via GraphQL and REST APIs. "
-            "Supports resume from checkpoint (state.json). "
-            "Output: data/udemy_courses.csv"
-        ),
+        bash_command=f"cd {shlex.quote(UDEMY_SCRAPER_DIR)} && python3 main.py ",
+        execution_timeout=timedelta(hours=8),
     )
 
-    # ── 2.5 Scrape Udacity ───────────────────────────────────────────────────
     scrape_udacity = BashOperator(
         task_id="scrape_udacity",
-        bash_command=(
-            f"cd {UDACITY_SCRAPER_DIR} && "
-            "python3 main.py "
-        ),
+        bash_command=f"cd {shlex.quote(UDACITY_SCRAPER_DIR)} && python3 main.py ",
         execution_timeout=timedelta(hours=8),
-        doc_md="Runs the Udacity scraper (main.py) with 10 threads.",
     )
 
-    # ── 2.6 Scrape Coursera ──────────────────────────────────────────────────
     scrape_coursera = BashOperator(
         task_id="scrape_coursera",
-        bash_command=(
-            f"cd {COURSERA_SCRAPER_DIR} && "
-            "pip install cloudscraper beautifulsoup4 && "
-            "python3 main.py "
-        ),
+        bash_command=f"cd {shlex.quote(COURSERA_SCRAPER_DIR)} && python3 main.py ",
         execution_timeout=timedelta(hours=8),
-        doc_md="Runs the Coursera scraper (main.py).",
     )
 
-    # ── 3. Align & copy CSVs to seeds ────────────────────────────────────────
     align_and_copy = PythonOperator(
         task_id="align_and_copy_csvs",
         python_callable=align_and_copy_csv,
-        doc_md=(
-            "Reads Udemy, Udacity, and Coursera output CSVs, aligns schemas to match "
-            "dbt expectations, deduplicates, and copies to seeds/."
-        ),
     )
 
-    # ── 4. dbt deps ──────────────────────────────────────────────────────────
     dbt_deps = BashOperator(
         task_id="dbt_deps",
         bash_command=dbt_command("deps"),
-        doc_md="Install dbt packages (dbt_utils).",
     )
 
-    # ── 5. dbt seed ──────────────────────────────────────────────────────────
-    dbt_seed = BashOperator(
-        task_id="dbt_seed",
-        bash_command=dbt_command("seed"),
-        doc_md="Load CSV seed files into DuckDB.",
+    load_raw_tables = BashOperator(
+        task_id="load_raw_tables",
+        bash_command=(
+            "python3 -m src.warehouse.load_raw --source full "
+            f"--csv-dir {shlex.quote(RAW_EXPORT_DIR)} "
+            f"--db-path {shlex.quote(DUCKDB_PATH)} "
+        ),
     )
 
-    # ── 6. dbt snapshot ──────────────────────────────────────────────────────
+    dbt_run_staging_intermediate = BashOperator(
+        task_id="dbt_run_staging_intermediate",
+        bash_command=dbt_command("run --select staging intermediate"),
+    )
+
     dbt_snapshot = BashOperator(
         task_id="dbt_snapshot",
         bash_command=dbt_command("snapshot"),
-        doc_md="Run the offering_snapshot (SCD Type 2).",
     )
 
-    # ── 7. dbt run ───────────────────────────────────────────────────────────
-    dbt_run = BashOperator(
-        task_id="dbt_run",
-        bash_command=dbt_command("run"),
-        doc_md="Build all dbt models: staging → intermediate → marts → semantic.",
+    dbt_run_marts_semantic = BashOperator(
+        task_id="dbt_run_marts_semantic",
+        bash_command=dbt_command("run --select marts semantic"),
     )
 
-    # ── 8. dbt test ──────────────────────────────────────────────────────────
     dbt_test = BashOperator(
         task_id="dbt_test",
         bash_command=dbt_command("test"),
-        doc_md="Run all data quality tests.",
     )
 
-    # ── Task Dependencies ────────────────────────────────────────────────────
-    # Scrapers (in parallel) → align_and_copy → dbt chain
     validate_cookie >> scrape_udemy
-    [scrape_udemy, scrape_udacity, scrape_coursera] >> align_and_copy >> dbt_deps >> dbt_seed >> dbt_snapshot >> dbt_run >> dbt_test
+    (
+        [scrape_udemy, scrape_udacity, scrape_coursera]
+        >> align_and_copy
+        >> dbt_deps
+        >> load_raw_tables
+        >> dbt_run_staging_intermediate
+        >> dbt_snapshot
+        >> dbt_run_marts_semantic
+        >> dbt_test
+    )

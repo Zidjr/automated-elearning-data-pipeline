@@ -1,152 +1,141 @@
+"""Course Data Pipeline DAG.
+
+Runs the end-to-end DuckDB and dbt warehouse build for Coursera, Udemy, and Udacity:
+    1. dbt_deps: install dbt packages (dbt_utils)
+    2. load_raw_tables: load raw platform tables from Parquet sample or full CSVs
+    3. dbt_run_staging_intermediate: build staging and intermediate standardization views
+    4. dbt_snapshot: capture SCD Type 2 history (offering_snapshot)
+    5. dbt_run_marts_semantic: materialize Star Schema dimensions, fact, and 5 semantic marts
+    6. dbt_test: run all 93 dbt data quality tests
 """
-Course Data Pipeline DAG
-========================
-Orchestrates the dbt pipeline for course data from Coursera, Udemy, and Udacity.
 
-Pipeline steps:
-    1. dbt deps      – Install dbt packages (dbt_utils)
-    2. dbt seed      – Load CSV seed data into DuckDB
-    3. dbt snapshot  – Capture SCD Type 2 snapshots (offering_snapshot)
-    4. dbt run       – Build all models (staging → intermediate → marts → semantic)
-    5. dbt test      – Run all data quality tests
-
-Trigger: Manual only (schedule_interval=None)
-
-Works with both:
-  - Local Airflow: set AIRFLOW_HOME env var (defaults to /opt/airflow)
-  - Docker Compose: paths set via env vars in docker-compose.yml
-"""
+from __future__ import annotations
 
 import os
+import shlex
 from datetime import datetime, timedelta
 
 from airflow import DAG
 from airflow.operators.bash import BashOperator
 
-# ──────────────────────────────────────────────────────────────────────────────
-# Path Configuration
-# ──────────────────────────────────────────────────────────────────────────────
-# Docker: env vars are set in docker-compose.yml
-# Local:  env vars should be exported before starting Airflow, or the defaults
-#         below will be used (they assume the repo is inside AIRFLOW_HOME).
-
 AIRFLOW_HOME = os.environ.get("AIRFLOW_HOME", "/opt/airflow")
-
-# Where the dbt project lives (contains dbt_project.yml, models/, etc.)
 DBT_PROJECT_DIR = os.environ.get(
     "DBT_PROJECT_DIR",
     os.path.join(AIRFLOW_HOME, "course-data-pipeline", "dbt_project"),
 )
-
-# Where profiles.yml lives (dbt connection config). We keep it inside dbt_project/
-# so the whole project is self-contained and portable.
-DBT_PROFILES_DIR = os.environ.get(
-    "DBT_PROFILES_DIR",
-    os.path.join(AIRFLOW_HOME, "course-data-pipeline", "dbt_project"),
-)
-
-# dbt executable — on PATH in Docker; locally may need full path.
+DBT_PROFILES_DIR = os.environ.get("DBT_PROFILES_DIR", DBT_PROJECT_DIR)
 DBT_EXECUTABLE = os.environ.get("DBT_EXECUTABLE", "dbt")
+DUCKDB_PATH = os.environ.get(
+    "ELEARNING_DUCKDB_PATH",
+    os.path.join(AIRFLOW_HOME, "data", "warehouse", "airflow_elearning.duckdb"),
+)
+DATA_SOURCE = os.environ.get("ELEARNING_DATA_SOURCE", "sample")
+SAMPLE_DIR = os.environ.get(
+    "ELEARNING_SAMPLE_DIR",
+    os.path.join(AIRFLOW_HOME, "data", "sample"),
+)
+RAW_CSV_DIR = os.environ.get("ELEARNING_RAW_CSV_DIR", "")
 
 
 def dbt_command(subcommand: str) -> str:
-    """Build a dbt CLI command string.
-
-    Adds a trailing space so BashOperator doesn't append a temp filename
-    to the last argument (this is a known Airflow BashOperator behavior).
-    """
+    """Build a safe dbt CLI command string with trailing space for BashOperator."""
     return (
-        f"cd {DBT_PROJECT_DIR} && "
-        f"{DBT_EXECUTABLE} {subcommand} "
-        f"--project-dir {DBT_PROJECT_DIR} "
-        f"--profiles-dir {DBT_PROFILES_DIR} "
+        f"cd {shlex.quote(DBT_PROJECT_DIR)} && "
+        f"ELEARNING_DUCKDB_PATH={shlex.quote(DUCKDB_PATH)} "
+        f"{shlex.quote(DBT_EXECUTABLE)} {subcommand} "
+        f"--project-dir {shlex.quote(DBT_PROJECT_DIR)} "
+        f"--profiles-dir {shlex.quote(DBT_PROFILES_DIR)} "
     )
 
 
-# ──────────────────────────────────────────────────────────────────────────────
-# Default Arguments
-# ──────────────────────────────────────────────────────────────────────────────
+def load_raw_command() -> str:
+    """Build the DuckDB raw loader command honoring ELEARNING_DATA_SOURCE."""
+    cmd = (
+        f"python3 -m src.warehouse.load_raw "
+        f"--source {shlex.quote(DATA_SOURCE)} "
+        f"--db-path {shlex.quote(DUCKDB_PATH)} "
+        f"--sample-dir {shlex.quote(SAMPLE_DIR)} "
+    )
+    if DATA_SOURCE == "full" and RAW_CSV_DIR:
+        cmd += f"--csv-dir {shlex.quote(RAW_CSV_DIR)} "
+    return cmd
+
 
 default_args = {
     "owner": "course_data_team",
     "depends_on_past": False,
-    "start_date": datetime(2024, 1, 1),
+    "start_date": datetime(2025, 1, 1),
     "email_on_failure": False,
     "email_on_retry": False,
     "retries": 1,
     "retry_delay": timedelta(minutes=2),
 }
 
-# ──────────────────────────────────────────────────────────────────────────────
-# DAG Definition
-# ──────────────────────────────────────────────────────────────────────────────
-
 with DAG(
     dag_id="course_data_pipeline",
     default_args=default_args,
     description=(
-        "End-to-end dbt pipeline for course data from Coursera, Udemy, and Udacity. "
-        "Runs: dbt deps → dbt seed → dbt snapshot → dbt run → dbt test."
+        "End-to-end DuckDB + dbt warehouse pipeline for Coursera, Udemy, and Udacity "
+        "(deps -> load_raw -> staging/intermediate -> SCD2 snapshot -> marts/semantic -> tests)."
     ),
-    schedule_interval=None,   # Manual trigger only
+    schedule=None,
     catchup=False,
-    tags=["dbt", "duckdb", "courses", "etl", "semantic"],
+    tags=["dbt", "duckdb", "courses", "etl", "semantic", "scd2"],
     doc_md=__doc__,
 ) as dag:
-
-    # ── 1. Install dbt packages ──────────────────────────────────────────────
     dbt_deps = BashOperator(
         task_id="dbt_deps",
         bash_command=dbt_command("deps"),
-        doc_md="Install dbt packages (dbt_utils 1.4.0). Must run first.",
+        doc_md="Install dbt packages pinned in packages.yml (dbt_utils 1.4.0).",
     )
 
-    # ── 2. Seed CSV data into DuckDB ─────────────────────────────────────────
-    dbt_seed = BashOperator(
-        task_id="dbt_seed",
-        bash_command=dbt_command("seed"),
+    load_raw_tables = BashOperator(
+        task_id="load_raw_tables",
+        bash_command=load_raw_command(),
         doc_md=(
-            "Load CSV seed files (coursera_final_data, udacity_final_data, "
-            "udemy_final_data) into the DuckDB database. "
-            "Must complete before staging models can reference source tables."
+            "Idempotently load raw Coursera, Udacity, and Udemy tables into DuckDB "
+            "from the committed stratified Parquet sample or full CSV exports."
         ),
     )
 
-    # ── 3. Snapshot (SCD Type 2) ─────────────────────────────────────────────
+    dbt_run_staging_intermediate = BashOperator(
+        task_id="dbt_run_staging_intermediate",
+        bash_command=dbt_command("run --select staging intermediate"),
+        doc_md=(
+            "Build staging and intermediate views (including int_courses_standardized) "
+            "before executing the SCD Type 2 snapshot."
+        ),
+    )
+
     dbt_snapshot = BashOperator(
         task_id="dbt_snapshot",
         bash_command=dbt_command("snapshot"),
         doc_md=(
-            "Run the offering_snapshot to capture SCD Type 2 changes. "
-            "Must run after seed (needs int_courses_standardized view) "
-            "and before dim_offering (which reads the snapshot table)."
+            "Run offering_snapshot (SCD Type 2) tracking title, description, skills, "
+            "course_url, and EGP price changes across offerings."
         ),
     )
 
-    # ── 4. Build all dbt models ──────────────────────────────────────────────
-    dbt_run = BashOperator(
-        task_id="dbt_run",
-        bash_command=dbt_command("run"),
+    dbt_run_marts_semantic = BashOperator(
+        task_id="dbt_run_marts_semantic",
+        bash_command=dbt_command("run --select marts semantic"),
         doc_md=(
-            "Build all dbt models in DAG order: "
-            "staging → intermediate → marts (dimensions + facts) → semantic. "
-            "The snapshot must exist before this step (dim_offering reads it)."
+            "Materialize the Star Schema (8 dimensions + fact_offerings) and all "
+            "5 semantic marts consumed by the analytics dashboard."
         ),
     )
 
-    # ── 5. Run all data quality tests ────────────────────────────────────────
     dbt_test = BashOperator(
         task_id="dbt_test",
         bash_command=dbt_command("test"),
-        doc_md=(
-            "Run all data quality tests: uniqueness, not_null, "
-            "accepted_values, relationships, accepted_range. "
-            "Runs after all models are built."
-        ),
+        doc_md="Run all 93 dbt data quality tests across staging, intermediate, marts, and semantic.",
     )
 
-    # ── Task Dependencies ────────────────────────────────────────────────────
-    # Linear pipeline: deps → seed → snapshot → run → test
-    # This avoids race conditions that occur with `dbt build` where seeds,
-    # models, and snapshots run concurrently.
-    dbt_deps >> dbt_seed >> dbt_snapshot >> dbt_run >> dbt_test
+    (
+        dbt_deps
+        >> load_raw_tables
+        >> dbt_run_staging_intermediate
+        >> dbt_snapshot
+        >> dbt_run_marts_semantic
+        >> dbt_test
+    )

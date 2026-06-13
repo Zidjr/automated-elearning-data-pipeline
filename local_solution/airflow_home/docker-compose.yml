@@ -1,0 +1,93 @@
+name: elearning-airflow
+
+x-airflow-common: &airflow-common
+  image: automated-elearning-airflow:2.9.3
+  environment: &airflow-env
+    AIRFLOW__CORE__DAGS_FOLDER: /opt/airflow/dags
+    AIRFLOW__CORE__LOAD_EXAMPLES: "False"
+    AIRFLOW__CORE__EXECUTOR: LocalExecutor
+    AIRFLOW__CORE__DAGS_ARE_PAUSED_AT_CREATION: "False"
+    AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://${POSTGRES_USER:-airflow}:${POSTGRES_PASSWORD:-airflow}@postgres:5432/${POSTGRES_DB:-airflow}
+    AIRFLOW_HOME: /opt/airflow
+    PYTHONPATH: /opt/airflow
+    DBT_PROJECT_DIR: /opt/airflow/course-data-pipeline/dbt_project
+    DBT_PROFILES_DIR: /opt/airflow/course-data-pipeline/dbt_project
+    ELEARNING_DUCKDB_PATH: ${ELEARNING_DUCKDB_PATH:-/opt/airflow/data/warehouse/airflow_elearning.duckdb}
+    ELEARNING_DATA_SOURCE: ${ELEARNING_DATA_SOURCE:-sample}
+    ELEARNING_SAMPLE_DIR: /opt/airflow/data/sample
+    ELEARNING_RAW_CSV_DIR: ${ELEARNING_RAW_CSV_DIR:-}
+    UDEMY_COOKIE: ${UDEMY_COOKIE:-}
+  volumes: &airflow-volumes
+    - ./dags:/opt/airflow/dags
+    - ./course-data-pipeline:/opt/airflow/course-data-pipeline
+    - ../../src:/opt/airflow/src:ro
+    - ../../data/sample:/opt/airflow/data/sample:ro
+    - ../../data/warehouse:/opt/airflow/data/warehouse
+    - ../../scrapers:/opt/airflow/scrapers:ro
+    - airflow_logs:/opt/airflow/logs
+
+services:
+  postgres:
+    image: postgres:16
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-airflow}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-airflow}
+      POSTGRES_DB: ${POSTGRES_DB:-airflow}
+    ports:
+      - "127.0.0.1:${POSTGRES_PORT:-5433}:5432"
+    volumes:
+      - pg16_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-airflow}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  airflow-init:
+    <<: *airflow-common
+    build:
+      context: .
+      dockerfile: Dockerfile
+    entrypoint: /bin/bash
+    command:
+      - -c
+      - |
+        set -euo pipefail
+        airflow db migrate
+        airflow users create \
+          --username "${AIRFLOW_ADMIN_USER:-airflow}" \
+          --password "${AIRFLOW_ADMIN_PASSWORD:-airflow}" \
+          --firstname Airflow \
+          --lastname Admin \
+          --role Admin \
+          --email "${AIRFLOW_ADMIN_EMAIL:-admin@example.com}" || true
+        echo "Airflow database migration and admin user ready."
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  airflow-webserver:
+    <<: *airflow-common
+    depends_on:
+      airflow-init:
+        condition: service_completed_successfully
+    ports:
+      - "127.0.0.1:${AIRFLOW_PORT:-8080}:8080"
+    command: ["webserver", "-p", "8080"]
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:8080/health || exit 1"]
+      interval: 10s
+      timeout: 10s
+      retries: 12
+      start_period: 30s
+
+  airflow-scheduler:
+    <<: *airflow-common
+    depends_on:
+      airflow-init:
+        condition: service_completed_successfully
+    command: ["scheduler"]
+
+volumes:
+  pg16_data:
+  airflow_logs:
