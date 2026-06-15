@@ -1,85 +1,74 @@
-# 📘 The Ultimate Course Data Pipeline: A Beginner's Guide
+# Course Data Pipeline: Beginner's User Guide
 
-Welcome! This guide is written specifically for users who may not have a technical background but want to understand what this project does, why it’s so important, and how to use it effortlessly.
-
----
-
-## 🌟 What is this project?
-
-Imagine you are trying to find the perfect online course. You go to **Coursera**, **Udemy**, and **Udacity**. 
-* Udemy might list a course as "Level 1" taking "300 minutes".
-* Coursera might list a similar course as "Beginner" taking "5 hours".
-* Udacity might use completely different tags and price formats.
-
-If you are trying to build an app that recommends the best course to a student, this messy, mismatched data is a nightmare! 
-
-**This project acts as a Universal Translator and Cleaner.** It takes all that messy data from different websites and magically cleans, organizes, and standardizes it into one beautiful, easy-to-read format. 
+This guide explains what the Automated E-Learning Data Pipeline does in plain language and shows how to run both the **Interactive Course Intelligence Dashboard** and the **Apache Airflow** pipeline locally.
 
 ---
 
-## 🧠 Why is this so important? (The Recommendation System)
+## What Is This Project?
 
-You might have heard the phrase: *"Garbage In, Garbage Out."* 
-Artificial Intelligence and Recommendation Systems are only as smart as the data you feed them. 
+If you pull course data from **Coursera**, **Udemy**, and **Udacity**, each site structures it differently:
+- Udemy lists durations in minutes or hours with one-time EGP course prices.
+- Coursera and Udacity use monthly EGP subscriptions and different level/category labels.
 
-If we feed a recommendation system messy data, it won't realize that a Coursera course and a Udemy course are actually the perfect match for the same student. By running this pipeline first, we ensure that:
-1. **Apples are compared to Apples:** Prices, difficulties, and durations are all converted into standard terms.
-2. **History is remembered:** If a course changes its price or title, our system remembers the old version just in case a student liked the original syllabus.
-3. **High Quality:** The pipeline automatically checks the data for missing links, broken IDs, and weird values before it ever reaches the recommendation engine.
-
-Simply put: **This pipeline is the brain that makes the recommendation engine smart.**
+This project cleans and aligns all three catalogs (**237,073** full-catalog offerings) into a single DuckDB warehouse. It checks the output with **93 automated quality tests**, tracks price and title changes over time (SCD Type 2), and powers an interactive 4-view web dashboard.
 
 ---
 
-## ⚙️ What does the pipeline actually do? (In plain English)
+## What Does the Pipeline Do?
 
-When you press the "Start" button, the system automatically does the following:
-
-1. **The Cleanup Crew:** It looks at all the raw data and throws away duplicates or broken records.
-2. **The Translator:** It converts varying descriptions (like "300 mins" vs "5 hours") into a single standardized format.
-3. **The Organizer:** It splits the huge wall of data into neat, organized folders (one for Instructors, one for Platforms, one for the Course details).
-4. **The Quality Inspector:** It runs over 70 automated checks to guarantee the data is 100% perfect.
+1. **The Loader (`load_raw_tables`):** Loads either the built-in 3-platform sample (`data/sample/*.parquet`) or full CSV exports into DuckDB.
+2. **The Translator (`staging` & `intermediate`):** Converts durations into hours, standardizes 32 languages and 5 difficulty levels, and groups EGP prices from `Free` up to `Premium`.
+3. **The Historian (`offering_snapshot`):** Tracks changes to course titles, descriptions, skills, URLs, and EGP prices without erasing past versions.
+4. **The Organizer (`marts` & `semantic`):** Builds an 8-dimension Star Schema plus 5 ready-to-query analytics tables.
+5. **The Quality Inspector (`dbt test`):** Runs **93 automated checks** to catch broken links, missing keys, or out-of-range ratings.
 
 ---
 
-## 🚀 How to use the Application
+## How to Run the Dashboard (Recommended First Step)
 
-You don't need to be a programmer to run this! Just follow these simple steps to start the pipeline.
+From the project root folder:
 
-### Step 1: Start the Engine
-1. Open your computer's terminal (or command prompt).
-2. Navigate to the folder where you saved this project.
-3. Type the following command and press Enter:
-   ```bash
-   docker compose up -d
-   ```
-   *(This tells your computer to safely turn on all the background engines).*
-
-### Step 2: Open the Control Panel
-1. Open your web browser (Chrome, Safari, Edge, etc.).
-2. Go to this address: **[http://localhost:8080](http://localhost:8080)**
-3. You will see a login screen. 
-   * **Username:** `airflow`
-   * **Password:** `airflow`
-
-### Step 3: Run the Pipeline
-You are now inside the control panel (called Apache Airflow). 
-1. Look for the pipeline named **`course_data_pipeline`**.
-2. On the left side of its name, you will see a little toggle switch. Click it so it turns blue (this "unpauses" the pipeline).
-3. On the right side, click the **Play button** (▶️) and select **"Trigger DAG"**.
-
-### Step 4: Watch it Work!
-That's it! The system is now doing all the heavy lifting. 
-* You will see little circles next to the pipeline. 
-* **Light Green** means it's working.
-* **Dark Green** means it finished successfully!
-* *(Note: If it turns **Red**, don't panic! This usually just means the initial raw data hasn't been added to the system yet).*
-
-### Step 5: Shutting Down
-When you are completely finished and want to turn off the engine to save computer memory, go back to your terminal and type:
 ```bash
-docker compose down -v
+# 1. Install Python dependencies
+make sync
+
+# 2. Load the built-in sample dataset and build the warehouse
+make load-sample
+make dbt-build
+
+# 3. Build and launch the interactive 4-view web dashboard
+make dashboard-install
+make dashboard-build
+make dashboard
 ```
 
+Open **[http://127.0.0.1:8050](http://127.0.0.1:8050)** in your browser to explore:
+- **Overview:** Cross-filtered catalog KPIs, top domains, and platform comparison.
+- **Pricing & Quality:** EGP pricing brackets, quality tier breakdowns, and price-vs-rating value scatter.
+- **Instructors & Domains:** Ranked instructor leaderboard and domain-by-difficulty density heatmap.
+- **Course Explorer:** Keyword and budget search across the catalog plus live DuckDB Warehouse Lineage and SCD Type 2 status.
+
 ---
-*Thank you for using the Course Data Pipeline! Your data is now perfectly clean and ready for the future.*
+
+## How to Run the Apache Airflow Control Panel (Docker)
+
+### Step 1: Start the Engine
+Make sure Docker Desktop is running, then from the repository root run:
+```bash
+AIRFLOW_PORT=8080 make airflow-up
+```
+*(If port 8080 is already busy on your machine, pick another port such as `AIRFLOW_PORT=8081 make airflow-up`.)*
+
+### Step 2: Open Airflow
+1. Visit **[http://127.0.0.1:8080](http://127.0.0.1:8080)** in your browser.
+2. Sign in with the default local credentials (`airflow` / `airflow`, configurable in `.env`).
+
+### Step 3: Trigger the Pipeline
+1. Locate **`course_data_pipeline`**.
+2. Click the **Play** button and select **Trigger DAG**.
+3. Wait for all 6 stages to turn dark green: `dbt_deps` → `load_raw_tables` → `dbt_run_staging_intermediate` → `dbt_snapshot` → `dbt_run_marts_semantic` → `dbt_test`.
+
+### Step 4: Shut Down Cleanly
+```bash
+make airflow-down
+```
