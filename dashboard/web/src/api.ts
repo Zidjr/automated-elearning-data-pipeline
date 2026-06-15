@@ -17,8 +17,7 @@ export const QUALITY_COLORS: Record<string, string> = {
 const staticCache = new Map<string, Promise<unknown>>();
 
 function isStaticDemoMode(): boolean {
-  const meta = import.meta as unknown as { env?: Record<string, string> };
-  return meta?.env?.VITE_STATIC_DEMO === "true";
+  return import.meta.env.VITE_STATIC_DEMO === "true";
 }
 
 function loadStaticJson<T>(file: string): Promise<T> {
