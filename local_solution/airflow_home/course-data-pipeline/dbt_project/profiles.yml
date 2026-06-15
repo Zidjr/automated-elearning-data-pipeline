@@ -1,0 +1,10 @@
+# Portable dbt profiles.yml for automated-elearning-data-pipeline
+# Override database location with ELEARNING_DUCKDB_PATH (used by CLI, Makefile, CI, Airflow).
+
+dbt_project:
+  target: dev
+  outputs:
+    dev:
+      type: duckdb
+      path: "{{ env_var('ELEARNING_DUCKDB_PATH', '../../../../data/warehouse/elearning.duckdb') }}"
+      threads: 4
